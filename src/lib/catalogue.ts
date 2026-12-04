@@ -154,7 +154,7 @@ export function loadFingerprints(): Promise<FingerprintDb | null> {
       if (!bin || !txt) return null
       const n = new DataView(bin).getUint32(0, true)
       const data = new Uint32Array(bin.slice(4, 4 + n * FP_WORDS * 4))
-      const ids = txt.split('\n')
+      const ids = txt.split(/\r?\n/)
       return { ids, data, index: new Map(ids.map((id, i) => [id, i])) }
     })().catch(() => null)
     fpP.then((d) => {
