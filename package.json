@@ -9,7 +9,8 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "icons": "node scripts/gen-icons.mjs",
-    "deploy": "npm run build && gh-pages -d dist --dotfiles"
+    "deploy": "npm run build && gh-pages -d dist --dotfiles",
+    "catalogue": "node scripts/build-catalogue.mjs --refresh && node scripts/build-fingerprints.mjs"
   },
   "dependencies": {
     "idb-keyval": "^6.3.0",
@@ -24,6 +25,7 @@
     "@vitejs/plugin-react": "^6.3.0",
     "gh-pages": "^6.3.0",
     "oxlint": "^1.94.0",
+    "sharp": "^0.35.6",
     "typescript": "~7.0.2",
     "vite": "^8.4.0",
     "vite-plugin-pwa": "^2.0.0"

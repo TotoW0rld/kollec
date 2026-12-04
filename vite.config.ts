@@ -39,6 +39,17 @@ export default defineConfig({
         cleanupOutdatedCaches: true,
         runtimeCaching: [
           {
+            // Catalogue local et empreintes (reconnaissance hors-ligne) : téléchargés à la demande,
+            // puis servis depuis le cache et rafraîchis en arrière-plan.
+            urlPattern: ({ url }) => url.pathname.includes('/catalogue/'),
+            handler: 'StaleWhileRevalidate',
+            options: {
+              cacheName: 'catalogue',
+              expiration: { maxEntries: 30 },
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
+          {
             // Images des cartes : elles ne changent jamais → cache d'abord.
             urlPattern: ({ url }) => url.hostname === 'assets.tcgdex.net',
             handler: 'CacheFirst',

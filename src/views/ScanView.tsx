@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { cropCard, meanLuma, warmupOcr, type Rect } from '../lib/ocr'
+import { cropCard, locateCard, meanLuma, warmupOcr, type Rect } from '../lib/ocr'
 import { guessNameQuery, identify, identifyAutoLang, isConfident, type Candidate, type ParsedBottom } from '../lib/identify'
-import { readName, readNumber } from '../lib/scan'
+import { photoFingerprint, readAttacks, readHeader, readNumber } from '../lib/scan'
+import { recognize, type Reading, type Status } from '../lib/recognize'
+import { loadCatalogue, loadFingerprints } from '../lib/catalogue'
 import { addQty, itemKey, useAppState } from '../lib/store'
 import { getCard, getSet, guessImage } from '../lib/tcgdex'
 import { formatMoney, metaFromDetail, priceOf } from '../lib/price'
@@ -16,6 +18,8 @@ interface Result {
   cands: Candidate[]
   parsed: ParsedBottom
   nameText: string
+  status: Status
+  langReason: string
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -106,6 +110,14 @@ export function ScanView() {
   }, [startCamera, stopCamera])
 
   useEffect(() => {
+    // Précharge le catalogue local et les empreintes (mis en cache pour le hors-ligne).
+    loadCatalogue(settingsLang)
+    if (settingsLang !== 'fr') loadCatalogue('fr')
+    if (settingsLang !== 'en') loadCatalogue('en')
+    loadFingerprints()
+  }, [settingsLang])
+
+  useEffect(() => {
     setOcrLoad(0)
     warmupOcr(ocrLang, (p) => setOcrLoad(p))
       .then(() => setOcrLoad(null))
@@ -152,28 +164,56 @@ export function ScanView() {
         setHint('Place la carte dans le cadre')
         return null
       }
+      if (import.meta.env.DEV) (window as unknown as { __lastCard: HTMLCanvasElement }).__lastCard = card
+      const fp = photoFingerprint(card)
       const parsed = await readNumber(card, ocrLang)
       const found = parsed.numbers[0]
       setReadout(
         found
-          ? `${found.prefix}${found.num}/${found.totalPrefix}${found.total}${parsed.setCode ? ' · ' + parsed.setCode : ''}${parsed.langCode ? ' ' + parsed.langCode.toUpperCase() : ''}`
+          ? `${found.prefix}${found.num}/${found.totalPrefix}${found.total}${parsed.setCode ? ' · ' + parsed.setCode : ''}`
           : parsed.promo
             ? parsed.promo.localId
             : '',
       )
       setHint('Lecture du nom…')
-      const nameText = await readName(card, ocrLang)
-      // En automatique, sans numéro ni nom lisible, inutile de chercher.
-      if (!manual && !found && !parsed.promo && !guessNameQuery(nameText)) {
+      const head = await readHeader(card, ocrLang)
+      const fixed = scanLang === 'auto' ? undefined : scanLang
+      const reading: Reading = {
+        bottom: parsed,
+        name: head.name,
+        hp: head.hp,
+        attacks: [],
+        allText: [parsed.raw, head.text].join(' | '),
+        fp,
+      }
+      setHint('Recherche de la carte…')
+      let rec = await recognize(reading, settingsLang, fixed)
+      // Pas assez sûr : on lit aussi les attaques (plus lent, mais décisif sans nom lisible).
+      if (rec && rec.status !== 'sure') {
+        setHint('Lecture des attaques…')
+        const atk = await readAttacks(card, ocrLang)
+        reading.attacks = atk.lines
+        reading.allText += ' | ' + atk.text
+        rec = (await recognize(reading, settingsLang, fixed)) ?? rec
+      }
+      if (rec) return { cands: rec.cands, parsed, nameText: head.name, status: rec.status, langReason: rec.langReason }
+
+      // Repli (catalogue indisponible, ex. japonais) : recherche en ligne.
+      if (!manual && !found && !parsed.promo && !guessNameQuery(head.name)) {
         setHint('Approche la carte, nom et numéro bien visibles')
         return null
       }
-      setHint('Recherche de la carte…')
       const cands =
         scanLang === 'auto'
-          ? await identifyAutoLang(parsed, nameText, settingsLang, card)
-          : await identify(parsed, nameText, scanLang, card)
-      return { cands, parsed, nameText }
+          ? await identifyAutoLang(parsed, head.name, settingsLang, card)
+          : await identify(parsed, head.name, scanLang, card)
+      return {
+        cands,
+        parsed,
+        nameText: head.name,
+        status: isConfident(cands) ? 'sure' : cands.length ? 'doubt' : 'fail',
+        langReason: '',
+      }
     },
     [ocrLang, scanLang, settingsLang],
   )
@@ -202,16 +242,16 @@ export function ScanView() {
         }
         busyRef.current = true
         try {
-          const r = await analyze(cropCard(v, rect), false)
+          const r = await analyze(cropCard(v, locateCard(v, v.videoWidth, v.videoHeight, rect)), false)
           if (!alive) break
-          if (r && r.cands.length) {
+          if (r && r.cands.length && r.status !== 'fail') {
             const top = r.cands[0]
             const recentlyAdded = lastAdded.current.id === top.card.id && Date.now() - lastAdded.current.t < 6000
             if (recentlyAdded) {
               setHint('Déjà ajoutée — passe à la carte suivante')
             } else {
               stable.current = stable.current.id === top.card.id ? { id: top.card.id, n: stable.current.n + 1 } : { id: top.card.id, n: 1 }
-              if (isConfident(r.cands) || stable.current.n >= 2) accept(r)
+              if (r.status === 'sure' || stable.current.n >= 2) accept(r)
               else setHint('Ne bouge plus…')
             }
           } else if (r) {
@@ -258,7 +298,7 @@ export function ScanView() {
     const v = videoRef.current
     if (!rect || !v) return
     haptic()
-    runManual(cropCard(v, rect))
+    runManual(cropCard(v, locateCard(v, v.videoWidth, v.videoHeight, rect)))
   }
 
   const onFile = async (f: File | undefined) => {
@@ -276,7 +316,7 @@ export function ScanView() {
         const w = (h * 63) / 88
         rect = { x: (W - w) / 2, y: (H - h) / 2, w, h }
       }
-      await runManual(cropCard(bmp, rect))
+      await runManual(cropCard(bmp, locateCard(bmp, W, H, rect)))
     } catch {
       toast("Impossible de lire l'image", 'err')
     } finally {
@@ -544,6 +584,10 @@ function ScanResult({
       <div className="sr-main">
         <CardImage image={image} alt={c.card.name} className="sr-img" placeholder={c.card.localId} />
         <div className="sr-info">
+          <div className={`sr-status ${result.status}`}>
+            {result.status === 'sure' ? '✓ Carte reconnue' : result.status === 'doubt' ? 'À vérifier' : 'Incertain'}
+            {result.langReason === 'à confirmer' ? ' · vérifie la langue' : ''}
+          </div>
           <div className="sr-name">{c.card.name}</div>
           <div className="muted small">
             {c.set.name} · n° {c.card.localId}

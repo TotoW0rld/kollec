@@ -55,7 +55,7 @@ export async function readText(
   mode: 'line' | 'block' | 'sparse',
   whitelist = '',
   withWords = false,
-): Promise<{ text: string; confidence: number; words: OcrWord[] }> {
+): Promise<{ text: string; confidence: number; words: OcrWord[]; lines: OcrWord[] }> {
   // Un seul travail OCR à la fois : les appels sont mis en file.
   const job = queue.then(async () => {
     const w = await getWorker(lang)
@@ -66,12 +66,14 @@ export async function readText(
     })
     const r = await w.recognize(img, {}, { text: true, blocks: withWords })
     const words: OcrWord[] = []
+    const lines: OcrWord[] = []
     for (const b of r.data.blocks ?? [])
       for (const p of b.paragraphs)
-        for (const l of p.lines)
-          for (const wd of l.words)
-            words.push({ text: wd.text, h: wd.bbox.y1 - wd.bbox.y0, conf: wd.confidence })
-    return { text: r.data.text ?? '', confidence: r.data.confidence ?? 0, words }
+        for (const l of p.lines) {
+          lines.push({ text: l.text.trim(), h: l.bbox.y1 - l.bbox.y0, conf: l.confidence })
+          for (const wd of l.words) words.push({ text: wd.text, h: wd.bbox.y1 - wd.bbox.y0, conf: wd.confidence })
+        }
+    return { text: r.data.text ?? '', confidence: r.data.confidence ?? 0, words, lines }
   })
   queue = job.catch(() => {})
   return job
@@ -168,4 +170,98 @@ export const ZONES = {
   bottomRight: { x: 0.5, y: 0.89, w: 0.5, h: 0.1 },
   // Haut de carte : nom de la carte (toute la largeur : sa position varie selon les époques).
   name: { x: 0.02, y: 0.02, w: 0.96, h: 0.1 },
+}
+
+/**
+ * Cherche les bords réels de la carte autour du cadre guide (la carte est souvent un peu plus
+ * grande, plus petite ou décalée). Renvoie le rectangle de la carte, ou le cadre guide si les bords
+ * ne sont pas assez nets.
+ */
+export function locateCard(src: CanvasImageSource, srcW: number, srcH: number, guide: Rect): Rect {
+  const mx = guide.w * 0.16
+  const my = guide.h * 0.12
+  const ex = Math.max(0, guide.x - mx)
+  const ey = Math.max(0, guide.y - my)
+  const ew = Math.min(srcW, guide.x + guide.w + mx) - ex
+  const eh = Math.min(srcH, guide.y + guide.h + my) - ey
+  const W = 220
+  const H = Math.round((W * eh) / ew)
+  const c = document.createElement('canvas')
+  c.width = W
+  c.height = H
+  const ctx = c.getContext('2d', { willReadFrequently: true })!
+  ctx.drawImage(src, ex, ey, ew, eh, 0, 0, W, H)
+  const d = ctx.getImageData(0, 0, W, H).data
+  const g = new Float32Array(W * H)
+  for (let i = 0; i < W * H; i++) g[i] = d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114
+  const k = W / ew // échelle source → petite image
+  const gl = (guide.x - ex) * k
+  const gr = (guide.x + guide.w - ex) * k
+  const gt = (guide.y - ey) * k
+  const gb = (guide.y + guide.h - ey) * k
+  const gw = gr - gl
+  const gh = gb - gt
+
+  // Profil de gradient le long d'une colonne (bord vertical) ou d'une ligne (bord horizontal).
+  const colScore = (x: number) => {
+    if (x < 1 || x >= W - 1) return 0
+    let s = 0
+    let n = 0
+    for (let y = Math.max(1, Math.round(gt + gh * 0.2)); y < Math.min(H - 1, gb - gh * 0.2); y++) {
+      s += Math.abs(g[y * W + x + 1] - g[y * W + x - 1])
+      n++
+    }
+    return n ? s / n : 0
+  }
+  const rowScore = (y: number) => {
+    if (y < 1 || y >= H - 1) return 0
+    let s = 0
+    let n = 0
+    for (let x = Math.max(1, Math.round(gl + gw * 0.2)); x < Math.min(W - 1, gr - gw * 0.2); x++) {
+      s += Math.abs(g[(y + 1) * W + x] - g[(y - 1) * W + x])
+      n++
+    }
+    return n ? s / n : 0
+  }
+  // Bord le plus à l'extérieur parmi les plus nets (évite le cadre de l'illustration, à l'intérieur).
+  const findEdge = (from: number, to: number, score: (v: number) => number, outward: 1 | -1) => {
+    const lo = Math.max(1, Math.round(Math.min(from, to)))
+    const hi = Math.min(score === colScore ? W - 2 : H - 2, Math.round(Math.max(from, to)))
+    const vals: { v: number; s: number }[] = []
+    for (let v = lo; v <= hi; v++) vals.push({ v, s: score(v) })
+    if (!vals.length) return null
+    const sorted = [...vals].map((x) => x.s).sort((a, b) => a - b)
+    const max = sorted[sorted.length - 1]
+    const median = sorted[Math.floor(sorted.length / 2)]
+    if (max < 12 || max < median * 2.2) return null
+    const strong = vals.filter((x) => x.s >= max * 0.6)
+    return outward === 1 ? Math.max(...strong.map((x) => x.v)) : Math.min(...strong.map((x) => x.v))
+  }
+  const left = findEdge(gl - gw * 0.16, gl + gw * 0.12, colScore, -1)
+  const right = findEdge(gr - gw * 0.12, gr + gw * 0.16, colScore, 1)
+  const top = findEdge(gt - gh * 0.12, gt + gh * 0.1, rowScore, -1)
+  const bottom = findEdge(gb - gh * 0.1, gb + gh * 0.12, rowScore, 1)
+
+  const ratio = 63 / 88
+  let L = left
+  let R = right
+  let T = top
+  let B = bottom
+  // Bords manquants : déduits des autres grâce au format de la carte.
+  if (L !== null && R !== null && (T === null || B === null)) {
+    const h = (R - L) / ratio
+    if (T === null && B !== null) T = B - h
+    else if (B === null && T !== null) B = T + h
+  }
+  if (T !== null && B !== null && (L === null || R === null)) {
+    const w = (B - T) * ratio
+    if (L === null && R !== null) L = R - w
+    else if (R === null && L !== null) R = L + w
+  }
+  if (L === null || R === null || T === null || B === null) return guide
+  const w = R - L
+  const h = B - T
+  // Le rectangle trouvé doit ressembler à une carte et rester proche du cadre.
+  if (Math.abs(w / h / ratio - 1) > 0.09 || w < gw * 0.75 || w > gw * 1.3) return guide
+  return { x: ex + L / k, y: ey + T / k, w: w / k, h: h / k }
 }

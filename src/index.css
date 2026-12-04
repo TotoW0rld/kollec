@@ -1528,3 +1528,20 @@ select {
 .toolbar.wrap select {
   margin-left: auto;
 }
+.sr-status {
+  align-self: flex-start;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: #ffd34d22;
+  color: var(--accent);
+}
+.sr-status.sure {
+  background: #3ddc9722;
+  color: var(--ok);
+}
+.sr-status.fail {
+  background: #ff5c7a22;
+  color: var(--err);
+}

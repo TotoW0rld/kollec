@@ -59,6 +59,9 @@ export function parseBottom(text: string): ParsedBottom {
     'g',
   )
   for (const m of t.matchAll(re)) {
+    // Au moins un vrai chiffre de chaque côté : « Creatures / GAME » ne doit pas devenir « 5/64 ».
+    const realDigits = (x: string) => (x.match(/[0-9]/g)?.length ?? 0)
+    if (!realDigits(m[2]) || realDigits(m[4]) < Math.ceil(m[4].length / 2)) continue
     const num = fixDigits(m[2])
     const totalStr = fixDigits(m[4])
     if (!/^\d+$/.test(num) || !/^\d+$/.test(totalStr)) continue
